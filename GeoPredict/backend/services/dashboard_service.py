@@ -218,6 +218,7 @@ def get_dashboard_summary(
             message="Failed to query dashboard data from PostgreSQL.",
             code="DATABASE_QUERY_ERROR",
             status_code=503,
+            details={"reason": str(exc).splitlines()[0][:200]},
         ) from exc
 
 
@@ -232,27 +233,13 @@ def get_dashboard_choropleth(
     if metric not in {"population", "density", "palay"}:
         metric = "population"
 
-    with psycopg.connect(settings.database_url, connect_timeout=10) as conn:
-        with conn.cursor() as cur:
-            if metric in {"population", "density"}:
-                cur.execute(
-                    """
-                    SELECT MAX(dr.year)
-                    FROM dataset_records dr
-                    JOIN datasets d ON d.id = dr.dataset_id
-                    JOIN psgc_locations p ON p.psgc_code = dr.psgc_code
-                    WHERE p.geo_level = 'Reg'
-                      AND d.category = 'Population and Demographics'
-                      AND LOWER(dr.indicator_name) = 'population'
-                      AND d.status = 'active'
-                    """
-                )
-                latest_yr = int(cur.fetchone()[0] or 2024)
-                cur.execute(
-                    """
-                    WITH ranked AS (
-                        SELECT dr.psgc_code, p.name, p.area_km2, dr.year, dr.value,
-                               LAG(dr.value) OVER (PARTITION BY dr.psgc_code ORDER BY dr.year ASC) AS prev_val
+    try:
+        with psycopg.connect(settings.database_url, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                if metric in {"population", "density"}:
+                    cur.execute(
+                        """
+                        SELECT MAX(dr.year)
                         FROM dataset_records dr
                         JOIN datasets d ON d.id = dr.dataset_id
                         JOIN psgc_locations p ON p.psgc_code = dr.psgc_code
@@ -260,99 +247,122 @@ def get_dashboard_choropleth(
                           AND d.category = 'Population and Demographics'
                           AND LOWER(dr.indicator_name) = 'population'
                           AND d.status = 'active'
+                        """
                     )
-                    SELECT psgc_code, name, area_km2, value, prev_val
-                    FROM ranked
-                    WHERE year = %s
+                    latest_yr = int(cur.fetchone()[0] or 2024)
+                    cur.execute(
+                        """
+                        WITH ranked AS (
+                            SELECT dr.psgc_code, p.name, p.area_km2, dr.year, dr.value,
+                                   LAG(dr.value) OVER (PARTITION BY dr.psgc_code ORDER BY dr.year ASC) AS prev_val
+                            FROM dataset_records dr
+                            JOIN datasets d ON d.id = dr.dataset_id
+                            JOIN psgc_locations p ON p.psgc_code = dr.psgc_code
+                            WHERE p.geo_level = 'Reg'
+                              AND d.category = 'Population and Demographics'
+                              AND LOWER(dr.indicator_name) = 'population'
+                              AND d.status = 'active'
+                        )
+                        SELECT psgc_code, name, area_km2, value, prev_val
+                        FROM ranked
+                        WHERE year = %s
+                        """,
+                        (latest_yr,),
+                    )
+                    rows = cur.fetchall()
+                    items: List[ChoroplethRegionItem] = []
+                    for psgc_code, name, area_km2, val, prev_val in rows:
+                        area = float(area_km2) if area_km2 is not None else None
+                        growth = (
+                            round(((val - prev_val) / prev_val) * 100.0, 2)
+                            if prev_val and prev_val > 0
+                            else None
+                        )
+                        if metric == "density":
+                            if not area or area <= 0:
+                                continue
+                            num_val = round(float(val) / area, 1)
+                            fmt = f"{num_val:,.1f} /km²"
+                        else:
+                            num_val = float(round(val))
+                            fmt = f"{int(num_val):,}"
+
+                        items.append(
+                            ChoroplethRegionItem(
+                                psgc_code=psgc_code,
+                                name=name,
+                                value=num_val,
+                                formatted_value=fmt,
+                                growth_pct=growth,
+                                area_km2=area,
+                            )
+                        )
+                    items.sort(key=lambda x: x.value, reverse=True)
+                    return ChoroplethResponse(
+                        metric=metric,
+                        label="Population Density (2024)" if metric == "density" else "Population (2024 POPCEN)",
+                        unit="persons/km²" if metric == "density" else "persons",
+                        year=latest_yr,
+                        items=items,
+                    )
+
+                cur.execute(
+                    """
+                    SELECT dr.year
+                    FROM dataset_records dr
+                    JOIN datasets d ON d.id = dr.dataset_id
+                    JOIN psgc_locations p ON p.psgc_code = dr.psgc_code
+                    WHERE p.geo_level = 'Reg'
+                      AND d.category = 'Agriculture and Food Security'
+                      AND dr.indicator_name = 'Palay Production'
+                      AND d.status = 'active'
+                    GROUP BY dr.year
+                    HAVING COUNT(DISTINCT dr.psgc_code) >= 10
+                    ORDER BY dr.year DESC
+                    LIMIT 1
+                    """
+                )
+                yr_row = cur.fetchone()
+                latest_yr = int(yr_row[0]) if yr_row else 2025
+                cur.execute(
+                    """
+                    SELECT DISTINCT ON (dr.psgc_code)
+                           dr.psgc_code, p.name, p.area_km2, dr.value
+                    FROM dataset_records dr
+                    JOIN datasets d ON d.id = dr.dataset_id
+                    JOIN psgc_locations p ON p.psgc_code = dr.psgc_code
+                    WHERE p.geo_level = 'Reg'
+                      AND d.category = 'Agriculture and Food Security'
+                      AND dr.indicator_name = 'Palay Production'
+                      AND dr.year = %s
+                      AND d.status = 'active'
+                    ORDER BY dr.psgc_code, dr.value DESC
                     """,
                     (latest_yr,),
                 )
-                rows = cur.fetchall()
-                items: List[ChoroplethRegionItem] = []
-                for psgc_code, name, area_km2, val, prev_val in rows:
-                    area = float(area_km2) if area_km2 is not None else None
-                    growth = (
-                        round(((val - prev_val) / prev_val) * 100.0, 2)
-                        if prev_val and prev_val > 0
-                        else None
+                items = [
+                    ChoroplethRegionItem(
+                        psgc_code=r[0],
+                        name=r[1],
+                        value=float(r[3]),
+                        formatted_value=f"{float(r[3]):,.0f} MT",
+                        area_km2=float(r[2]) if r[2] is not None else None,
                     )
-                    if metric == "density":
-                        if not area or area <= 0:
-                            continue
-                        num_val = round(float(val) / area, 1)
-                        fmt = f"{num_val:,.1f} /km²"
-                    else:
-                        num_val = float(round(val))
-                        fmt = f"{int(num_val):,}"
-
-                    items.append(
-                        ChoroplethRegionItem(
-                            psgc_code=psgc_code,
-                            name=name,
-                            value=num_val,
-                            formatted_value=fmt,
-                            growth_pct=growth,
-                            area_km2=area,
-                        )
-                    )
+                    for r in cur.fetchall()
+                ]
                 items.sort(key=lambda x: x.value, reverse=True)
                 return ChoroplethResponse(
-                    metric=metric,
-                    label="Population Density (2024)" if metric == "density" else "Population (2024 POPCEN)",
-                    unit="persons/km²" if metric == "density" else "persons",
+                    metric="palay",
+                    label=f"Palay Production ({latest_yr})",
+                    unit="metric tons",
                     year=latest_yr,
                     items=items,
                 )
-
-            cur.execute(
-                """
-                SELECT dr.year
-                FROM dataset_records dr
-                JOIN datasets d ON d.id = dr.dataset_id
-                JOIN psgc_locations p ON p.psgc_code = dr.psgc_code
-                WHERE p.geo_level = 'Reg'
-                  AND d.category = 'Agriculture and Food Security'
-                  AND dr.indicator_name = 'Palay Production'
-                  AND d.status = 'active'
-                GROUP BY dr.year
-                HAVING COUNT(DISTINCT dr.psgc_code) >= 10
-                ORDER BY dr.year DESC
-                LIMIT 1
-                """
-            )
-            yr_row = cur.fetchone()
-            latest_yr = int(yr_row[0]) if yr_row else 2025
-            cur.execute(
-                """
-                SELECT DISTINCT ON (dr.psgc_code)
-                       dr.psgc_code, p.name, p.area_km2, dr.value
-                FROM dataset_records dr
-                JOIN datasets d ON d.id = dr.dataset_id
-                JOIN psgc_locations p ON p.psgc_code = dr.psgc_code
-                WHERE p.geo_level = 'Reg'
-                  AND d.category = 'Agriculture and Food Security'
-                  AND dr.indicator_name = 'Palay Production'
-                  AND dr.year = %s
-                  AND d.status = 'active'
-                ORDER BY dr.psgc_code, dr.value DESC
-                """,
-                (latest_yr,),
-            )
-            items = [
-                ChoroplethRegionItem(
-                    psgc_code=r[0],
-                    name=r[1],
-                    value=float(r[3]),
-                    formatted_value=f"{float(r[3]):,.0f} MT",
-                    area_km2=float(r[2]) if r[2] is not None else None,
-                )
-                for r in cur.fetchall()
-            ]
-            items.sort(key=lambda x: x.value, reverse=True)
-            return ChoroplethResponse(
-                metric="palay",
-                label=f"Palay Production ({latest_yr})",
-                unit="metric tons",
-                year=latest_yr,
-                items=items,
-            )
+    except psycopg.Error as exc:
+        logger.exception("Database query failed while building choropleth: %s", exc)
+        raise GeoPredictException(
+            message="Failed to query choropleth data from PostgreSQL.",
+            code="DATABASE_QUERY_ERROR",
+            status_code=503,
+            details={"reason": str(exc).splitlines()[0][:200]},
+        ) from exc
