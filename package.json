@@ -1,0 +1,11 @@
+{
+  "name": "melanie-geopredict-workspace",
+  "private": true,
+  "scripts": {
+    "dev": "npm --prefix GeoPredict/frontend run dev",
+    "build": "npm --prefix GeoPredict/frontend run build",
+    "lint": "npm --prefix GeoPredict/frontend run lint",
+    "start": "npm --prefix GeoPredict/frontend run start",
+    "backend": "powershell -Command \"Set-Location GeoPredict/backend; ./.venv/Scripts/python.exe -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000\""
+  }
+}
